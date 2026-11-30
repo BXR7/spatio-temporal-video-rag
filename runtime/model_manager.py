@@ -37,7 +37,7 @@ class RuntimeModelManager:
             from ingestion.ocr_extractor import OCRExtractor
             languages = [
                 item.strip()
-                for item in os.environ.get("VIDEO_RAG_OCR_LANGS", "en").split(",")
+                for item in os.environ.get("VIDEO_RAG_OCR_LANGS", "ar,en").split(",")
                 if item.strip()
             ]
             # EasyOCR internally uses DataParallel whose source device is
@@ -54,7 +54,7 @@ class RuntimeModelManager:
                 )
                 ocr_device = "cuda:0"
             self.ocr = OCRExtractor(
-                languages=languages or ["en"],
+                languages=languages or ["ar", "en"],
                 device=ocr_device,
                 autoload=False,
                 max_frames_per_clip=int(

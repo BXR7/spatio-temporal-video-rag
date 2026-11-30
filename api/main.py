@@ -314,7 +314,7 @@ def execute_search_once(request: SearchQueryRequest) -> SearchExecution:
         # GPU 1 stage 2: BGE reranker only.
         stage = time.perf_counter()
         reranker = model_manager.get_reranker()
-        candidates = reranker.rerank(query, candidates)
+        candidates = reranker.rerank(query, candidates, plan=plan)
         stages["cross_encoder_rerank"] = (
             time.perf_counter() - stage
         )
@@ -463,6 +463,10 @@ def _detailed(execution):
             "spatial_evidence",
             {},
         ),
+        frame_evidence=(
+            candidate.get("frame_evidence")
+            or payload.get("keyframes", [])
+        )[:5],
         scores=candidate.get("score_breakdown", {}),
         stage_latencies={
             key: round(value, 4)

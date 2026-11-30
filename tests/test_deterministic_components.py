@@ -8,7 +8,11 @@ from evaluation.metrics import evaluate_predictions, temporal_iou
 from search.confidence import ConfidenceCalculator
 from search.query_understanding import FastQueryUnderstander
 from search.refiner import TimestampRefiner
+from search.reranker import CrossEncoderReranker
+from search.retrieval_planner import RetrievalPlan
+from search.retriever import MultimodalRetriever
 from search.temporal_reasoner import TemporalReasoner
+from search.verification import VideoVerificationLayer
 
 
 def candidate(start, confidence=0.5, relation="none", satisfied=True):
@@ -53,10 +57,34 @@ def test_deterministic_query_parser():
     intent = FastQueryUnderstander(use_llm=False).analyze(
         "Show screen text EXPOSE 8080 while the speaker says port forwarding"
     )
-    assert intent.temporal_relation == "while"
+    assert intent.temporal_relation == "none"
+    assert intent.temporal_selector == "any"
+    assert intent.needs_visual is True
     assert intent.needs_ocr is True
     assert intent.needs_speech is True
-    assert intent.intent == "temporal_search"
+    assert intent.intent == "content_search"
+
+    llm_intent = FastQueryUnderstander(use_llm=False)._repair_llm(
+        "زاول يواجه المستقبل",
+        {
+            "temporal_relation": "while",
+            "temporal_selector": "first",
+            "needs_visual": True,
+            "needs_speech": True,
+            "needs_ocr": False,
+            "relation_left_modality": "speech",
+            "relation_right_modality": "speech",
+            "entities": [{"name": "زاول"}],
+            "expanded_queries": [{"query": "person facing camera"}],
+        },
+        intent,
+    )
+    assert llm_intent.temporal_relation == "while"
+    assert llm_intent.temporal_selector == "first"
+    assert llm_intent.intent == "temporal_search"
+    assert llm_intent.relation_left_modality != llm_intent.relation_right_modality
+    assert llm_intent.entities == ["زاول"]
+    assert "person facing camera" in llm_intent.expanded_queries
 
 
 def test_schema_validation():
@@ -97,3 +125,106 @@ def test_api_and_package_versions_are_consistent():
     )
     assert project_version is not None
     assert api.main.app.version == project_version.group(1)
+
+
+def test_arabic_ocr_normalization_and_verification():
+    norm = MultimodalRetriever._normalize_ocr_text("أَهْلاً بِكُمْ في EXPOSE 8080")
+    assert "اهلا بكم في expose 8080" == norm
+    score = MultimodalRetriever._ocr_lexical_score("أين يظهر النص العربي", "النص العربي يظهر هنا")
+    assert score >= 0.75
+
+    match = VideoVerificationLayer._match_ocr_region("أين مكتوب الذكاء الاصطناعي", "الذكاء الإصطناعي")
+    assert match["score"] >= 0.70
+
+
+def test_arabic_query_parser_and_speech_refinement():
+    intent = FastQueryUnderstander(use_llm=False).analyze(
+        "أين تظهر صورة الخادم بينما يتحدث المحاضر عن الحاويات"
+    )
+    assert intent.temporal_relation == "none"
+    assert intent.needs_visual is True
+    assert intent.needs_speech is True
+    assert intent.needs_ocr is True
+
+    refiner = TimestampRefiner()
+    span = refiner.find_speech_span(
+        [{"word": "الحَاوِيَات", "start": 10.0, "end": 11.2}],
+        "الحاويات",
+    )
+    assert span == (10.0, 11.2)
+
+
+def test_reranker_preserves_silent_visual_candidates():
+    plan = RetrievalPlan(
+        queries=["show the terminal diagram"],
+        modalities=["visual", "speech"],
+        modality_weights={"visual": 0.6, "speech": 0.4},
+    )
+    score = CrossEncoderReranker._blend_cross_score(
+        text="",
+        model_score=0.0,
+        lexical_score=0.0,
+        visual_score=0.9,
+        retrieval_similarity=0.5,
+        plan=plan,
+    )
+    assert score >= 0.85
+
+    unrelated_speech_score = CrossEncoderReranker._blend_cross_score(
+        text="hello everyone welcome back",
+        model_score=0.05,
+        lexical_score=0.0,
+        visual_score=1.0,
+        retrieval_similarity=0.4,
+        plan=plan,
+    )
+    assert unrelated_speech_score > 0.30
+
+
+def test_transcriber_loads_pcm16_mono_wav_without_pyav(tmp_path):
+    import wave
+    import numpy as np
+    from ingestion.transcriber import AudioTranscriber
+
+    wav_path = tmp_path / "sample.wav"
+    samples = (np.sin(np.linspace(0, 10, 1600)) * 16000).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(samples.tobytes())
+
+    loaded = AudioTranscriber._load_pcm16_mono(str(wav_path))
+    assert loaded is not None
+    assert loaded.dtype == np.float32
+    assert loaded.shape == (1600,)
+    assert float(np.max(np.abs(loaded))) <= 1.0
+
+
+def test_arabic_indic_digits_and_llm_json_repair():
+    assert MultimodalRetriever._normalize_ocr_text("منفذ ٨٠٨٠") == "منفذ 8080"
+    parsed = FastQueryUnderstander._parse_llm_json(
+        "```json\n{'temporal_relation'： 'none'， 'needs_visual': True、 'needs_ocr': False；}\n```"
+    )
+    assert parsed["temporal_relation"] == "none"
+    assert parsed["needs_visual"] is True
+    assert parsed["needs_ocr"] is False
+
+    parsed_inner_quotes = FastQueryUnderstander._parse_llm_json(
+        '{"visual_query": "man holding “plate”", "temporal_relation": "while"}'
+    )
+    assert parsed_inner_quotes["temporal_relation"] == "while"
+    assert "plate" in parsed_inner_quotes["visual_query"]
+
+    parsed_double_brace = FastQueryUnderstander._parse_llm_json(
+        '{{"temporal_relation": "while", "needs_ocr": true}}}'
+    )
+    assert parsed_double_brace["temporal_relation"] == "while"
+    assert parsed_double_brace["needs_ocr"] is True
+
+    intent = FastQueryUnderstander(use_llm=False).analyze("زاول يواجه المستقبل في الاخير")
+    assert intent.temporal_selector == "any"
+    assert intent.temporal_relation == "none"
+
+
+

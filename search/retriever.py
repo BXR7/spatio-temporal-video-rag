@@ -2,6 +2,8 @@
 from collections import defaultdict
 from typing import List, Dict, Any, Optional
 
+from search.text_utils import normalize_multilingual_text
+
 
 class MultimodalRetriever:
     def __init__(self, indexer: Any, embedder: Any):
@@ -24,10 +26,7 @@ class MultimodalRetriever:
 
     @staticmethod
     def _normalize_ocr_text(text):
-        import re
-        return " ".join(
-            re.findall(r"[a-z0-9._:/-]+", str(text).casefold())
-        )
+        return normalize_multilingual_text(text, keep_punctuation=True)
 
     @classmethod
     def _ocr_lexical_score(cls, query, text):
@@ -106,13 +105,22 @@ class MultimodalRetriever:
                     + 0.25 * lexical_score,
                 )
 
-            candidates.sort(
-                key=lambda item: (
-                    item.get("ocr_lexical_score", 0.0),
-                    item.get("rrf_score", 0.0),
-                ),
-                reverse=True,
-            )
+            if plan.primary_modality == "ocr":
+                candidates.sort(
+                    key=lambda item: (
+                        item.get("ocr_lexical_score", 0.0),
+                        item.get("rrf_score", 0.0),
+                    ),
+                    reverse=True,
+                )
+            else:
+                candidates.sort(
+                    key=lambda item: (
+                        1.0 if item.get("ocr_lexical_score", 0.0) >= 0.85 else 0.0,
+                        0.70 * item.get("rrf_score", 0.0) + 0.30 * item.get("ocr_lexical_score", 0.0),
+                    ),
+                    reverse=True,
+                )
 
         return candidates[:top_k]
 
@@ -152,7 +160,7 @@ class MultimodalRetriever:
         return sorted(aggregated.values(), key=lambda item: item["rrf_score"], reverse=True)
 
     def attach_fine_frame_evidence(
-        self, plan, candidates: List[Dict[str, Any]], video_id: Optional[str] = None, top_frames: int = 16
+        self, plan, candidates: List[Dict[str, Any]], video_id: Optional[str] = None, top_frames: int = 32
     ):
         if not candidates:
             return candidates

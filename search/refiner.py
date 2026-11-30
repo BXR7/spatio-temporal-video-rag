@@ -3,6 +3,8 @@ import re
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Tuple, Optional
 
+from search.text_utils import normalize_multilingual_text, tokenize_multilingual
+
 Span = Optional[Tuple[float, float]]
 
 
@@ -19,20 +21,17 @@ class TimestampRefiner:
 
     @staticmethod
     def _tokens(text: str):
-        stop = {
-            "where", "when", "what", "the", "a", "an", "is", "are", "in", "on", "at",
-            "show", "find", "moment", "متى", "أين", "في", "على", "التي", "الذي", "لحظة",
-        }
-        return [
-            token for token in re.findall(r"[\w.-]+", text.casefold())
-            if len(token) > 1 and token not in stop
-        ]
+        return tokenize_multilingual(text, min_len=2, keep_punctuation=False)
 
     @staticmethod
     def _similarity(a: str, b: str) -> float:
-        if a == b:
+        a_norm = normalize_multilingual_text(a, keep_punctuation=False)
+        b_norm = normalize_multilingual_text(b, keep_punctuation=False)
+        if not a_norm or not b_norm:
+            return 0.0
+        if a_norm == b_norm:
             return 1.0
-        return SequenceMatcher(None, a, b).ratio()
+        return SequenceMatcher(None, a_norm, b_norm).ratio()
 
     def find_speech_span(self, words: List[Dict[str, Any]], clause: str) -> Span:
         query_tokens = self._tokens(clause)

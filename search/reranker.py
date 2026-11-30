@@ -66,27 +66,88 @@ class CrossEncoderReranker:
         ]
         return "\n".join(part for part in parts if part).strip()
 
-    def rerank(self, query: str, candidates: List[Dict[str, Any]], top_k: int = 30):
+    @staticmethod
+    def _visual_scores(candidates: List[Dict[str, Any]]) -> List[float]:
+        raw = [
+            max(
+                0.0,
+                float(candidate.get("fine_visual_score", 0.0)),
+                float((candidate.get("per_modality_scores") or {}).get("visual", 0.0)),
+            )
+            for candidate in candidates
+        ]
+        positive = [score for score in raw if score > 0.0]
+        if not positive:
+            return [0.0 for _ in raw]
+        low, high = min(positive), max(positive)
+        span = high - low
+        normalized = []
+        for score in raw:
+            if score <= 0.0:
+                normalized.append(0.0)
+            elif span <= 1e-6:
+                normalized.append(min(1.0, max(score, 0.75)))
+            else:
+                normalized.append(min(1.0, 0.35 + 0.65 * ((score - low) / span)))
+        return normalized
+
+    @staticmethod
+    def _blend_cross_score(
+        text: str,
+        model_score: float,
+        lexical_score: float,
+        visual_score: float,
+        retrieval_similarity: float,
+        plan: Any = None,
+    ) -> float:
+        text_score = min(1.0, 0.80 * model_score + 0.20 * lexical_score) if text.strip() else 0.0
+        if plan is None:
+            return max(text_score, 0.75 * visual_score) if not text.strip() else text_score
+
+        modalities = getattr(plan, "modalities", None) or []
+        weights = getattr(plan, "modality_weights", None) or {}
+        if "visual" not in modalities:
+            return text_score
+
+        visual_weight = float(weights.get("visual", 0.0))
+        if "speech" not in modalities and "ocr" not in modalities:
+            visual_weight = 1.0
+        elif visual_weight <= 0.0:
+            visual_weight = 1.0 / max(len(modalities), 1)
+
+        if not text.strip():
+            return max(visual_score, min(1.0, float(retrieval_similarity)))
+
+        blended = (1.0 - 0.50 * visual_weight) * text_score + 0.50 * visual_weight * visual_score
+        return min(1.0, max(text_score, blended))
+
+    def rerank(
+        self,
+        query: str,
+        candidates: List[Dict[str, Any]],
+        top_k: int = 30,
+        plan: Any = None,
+    ):
         if not candidates:
             return candidates
         self.load_model()
 
+        selected = candidates[:top_k]
+        visual_scores = self._visual_scores(selected)
+
         if self.model is None or self.tokenizer is None:
-            for candidate in candidates:
-                candidate["cross_score"] = max(
+            for candidate, visual_score in zip(candidates, self._visual_scores(candidates)):
+                retrieval_sim = max(
                     0.0,
-                    min(
-                        float(candidate.get("retrieval_similarity", 0.0)),
-                        1.0,
-                    ),
+                    min(float(candidate.get("retrieval_similarity", 0.0)), 1.0),
                 )
+                candidate["cross_score"] = max(retrieval_sim, 0.75 * visual_score) if plan and "visual" in (getattr(plan, "modalities", None) or []) else retrieval_sim
             return sorted(
                 candidates,
                 key=lambda item: item["cross_score"],
                 reverse=True,
             )
 
-        selected = candidates[:top_k]
         texts = [self._text(candidate) for candidate in selected]
         pairs = [[query, text] for text in texts]
         inputs = self.tokenizer(
@@ -104,18 +165,24 @@ class CrossEncoderReranker:
         else:
             scores = torch.sigmoid(logits.float().reshape(-1))
 
-        for candidate, score in zip(
+        for candidate, score, text, visual_score in zip(
             selected,
             scores.detach().cpu().tolist(),
+            texts,
+            visual_scores,
         ):
-            model_score = float(score)
+            model_score = float(score) if text.strip() else 0.0
             lexical_score = float(
                 candidate.get("ocr_lexical_score", 0.0)
             )
             candidate["cross_model_score"] = model_score
-            candidate["cross_score"] = min(
-                1.0,
-                0.80 * model_score + 0.20 * lexical_score,
+            candidate["cross_score"] = self._blend_cross_score(
+                text=text,
+                model_score=model_score,
+                lexical_score=lexical_score,
+                visual_score=visual_score,
+                retrieval_similarity=float(candidate.get("retrieval_similarity", 0.0)),
+                plan=plan,
             )
         for candidate in candidates[top_k:]:
             candidate["cross_score"] = 0.0

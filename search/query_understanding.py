@@ -1,4 +1,4 @@
-import gc, json, os, re
+import ast, gc, json, os, re
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Any
 try:
@@ -6,6 +6,7 @@ try:
 except Exception:
     torch = None
 from search.device_detector import configured_devices, release_cuda
+from search.text_utils import normalize_multilingual_text
 
 VALID_MODALITIES = {"visual", "speech", "ocr"}
 
@@ -34,7 +35,7 @@ class FastQueryUnderstander:
 
     def __init__(self, device: Optional[str] = None, autoload: bool = False, use_llm: Optional[bool] = None):
         self.device = device or configured_devices()["search"]
-        self.use_llm = bool(use_llm) if use_llm is not None else os.environ.get("VIDEO_RAG_USE_LLM_PLANNER", "0") == "1"
+        self.use_llm = bool(use_llm) if use_llm is not None else os.environ.get("VIDEO_RAG_USE_LLM_PLANNER", "1") == "1"
         self.model = None
         self.tokenizer = None
         if autoload and self.use_llm:
@@ -67,31 +68,26 @@ class FastQueryUnderstander:
         release_cuda(self.device)
 
     @staticmethod
-    def _contains(text, terms):
-        t = text.casefold()
-        return any(x in t for x in terms)
+    def _validate_relation(value) -> str:
+        rel = str(value or "none").strip().casefold()
+        return rel if rel in {"while", "before", "after", "none"} else "none"
 
     @staticmethod
-    def _relation(value, query):
-        text = f"{value or ''} {query}".casefold()
-        if any(x in text for x in ("while", "during", "at the same time", "بينما", "أثناء")): return "while"
-        if any(x in text for x in ("before", "قبل")): return "before"
-        if any(x in text for x in ("after", "بعد")): return "after"
-        return "none"
-
-    @staticmethod
-    def _selector(value, query):
-        text = f"{value or ''} {query}".casefold()
-        if any(x in text for x in ("first", "earliest", "أول")): return "first"
-        if any(x in text for x in ("last", "latest", "آخر")): return "last"
-        return "any"
+    def _validate_selector(value) -> str:
+        sel = str(value or "any").strip().casefold()
+        return sel if sel in {"first", "last", "any"} else "any"
 
     @staticmethod
     def _modality(value, default):
-        text = str(value or "").casefold()
-        if "speech" in text or "spoken" in text: return "speech"
-        if "ocr" in text or "screen text" in text: return "ocr"
-        if "visual" in text or "image" in text: return "visual"
+        text = str(value or "").strip().casefold()
+        if text in VALID_MODALITIES:
+            return text
+        if "speech" in text:
+            return "speech"
+        if "ocr" in text:
+            return "ocr"
+        if "visual" in text:
+            return "visual"
         return default
 
     @staticmethod
@@ -119,28 +115,136 @@ class FastQueryUnderstander:
             print(f"[QueryUnderstander] invalid LLM output, fallback: {exc}")
             return deterministic
 
+    @staticmethod
+    def _extract_balanced_objects(text: str) -> List[str]:
+        objects = []
+        n = len(text)
+        for start in range(n):
+            if text[start] != "{":
+                continue
+            depth = 0
+            in_str = False
+            quote_char = ""
+            escaped = False
+            for idx in range(start, n):
+                ch = text[idx]
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == quote_char:
+                        in_str = False
+                else:
+                    if ch in ('"', "'"):
+                        in_str = True
+                        quote_char = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            objects.append(text[start:idx + 1])
+                            break
+        return objects
+
+    @classmethod
+    def _parse_llm_json(cls, text: str) -> Dict[str, Any]:
+        cleaned = re.sub(r"```(?:json)?", "", str(text or "")).replace("```", "")
+        cleaned = (
+            cleaned.replace("\uff0c", ",")
+            .replace("\u3001", ",")
+            .replace("\uff1b", ",")
+            .replace("\uff1a", ":")
+            .strip()
+        )
+        candidates = cls._extract_balanced_objects(cleaned)
+        if not candidates:
+            a, b = cleaned.find("{"), cleaned.rfind("}")
+            if a < 0 or b <= a:
+                raise ValueError("no JSON")
+            candidates = [cleaned[a:b + 1]]
+
+        last_err: Exception = ValueError("invalid JSON")
+        for raw_obj in candidates:
+            snippet = re.sub(r",\s*([}\]])", r"\1", raw_obj)
+            for variant in (snippet, snippet.replace("“", '"').replace("”", '"')):
+                try:
+                    data = json.loads(variant)
+                    if isinstance(data, dict):
+                        return data
+                except Exception as exc:
+                    last_err = exc
+                try:
+                    py_safe = re.sub(r"\btrue\b", "True", variant, flags=re.IGNORECASE)
+                    py_safe = re.sub(r"\bfalse\b", "False", py_safe, flags=re.IGNORECASE)
+                    py_safe = re.sub(r"\bnull\b", "None", py_safe, flags=re.IGNORECASE)
+                    data = ast.literal_eval(py_safe)
+                    if isinstance(data, dict):
+                        return data
+                except Exception as exc:
+                    last_err = exc
+        raise last_err
+
     def _llm(self, query):
-        system = ("Return ONLY JSON. Allowed temporal_selector: first,last,any. "
-                  "Allowed temporal_relation: while,before,after,none. "
-                  "Allowed modalities: visual,speech,ocr. Include visual_query,speech_query,ocr_query, "
-                  "needs_visual,needs_speech,needs_ocr,requires_spatial_grounding,modality_weights.")
+        system = (
+            'You are a multimodal video query planner. Return ONLY one valid JSON object with double quotes and no markdown. '
+            'Never include unescaped double quotes inside JSON string values. '
+            'Keys and semantics: '
+            '"temporal_selector" ("first" | "last" | "any": ordinal occurrence requested); '
+            '"temporal_relation" ("while" if two events/modalities must co-occur simultaneously, "before" if first precedes second, "after" if first follows second, "none" for a single-condition query); '
+            '"visual_query" (short clause for visual scene/objects; include English description if query is non-English); '
+            '"speech_query" (short clause for spoken words/narration); '
+            '"ocr_query" (short clause for on-screen text, code, numbers, or quoted tokens); '
+            '"primary_modality" ("visual" | "speech" | "ocr"); '
+            '"relation_left_modality" ("visual" | "speech" | "ocr": modality of the main/first clause); '
+            '"relation_right_modality" ("visual" | "speech" | "ocr": modality of the second/reference clause); '
+            '"needs_visual" (boolean), "needs_speech" (boolean), "needs_ocr" (boolean); '
+            '"requires_spatial_grounding" (boolean); '
+            '"modality_weights" (object mapping active modalities to weights summing to 1.0); '
+            '"expanded_queries" (array of 1-2 short query strings).'
+        )
         messages = [{"role":"system","content":system},{"role":"user","content":query}]
         prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
         with torch.inference_mode():
-            out = self.model.generate(**inputs, max_new_tokens=260, do_sample=False)
+            out = self.model.generate(**inputs, max_new_tokens=384, do_sample=False)
         text = self.tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-        a, b = text.find("{"), text.rfind("}")
-        if a < 0 or b <= a: raise ValueError("no JSON")
-        return json.loads(text[a:b+1])
+        return self._parse_llm_json(text)
+
+    @staticmethod
+    def _clean_str_list(raw, fallback=None):
+        items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, str) else [])
+        out = []
+        for item in items:
+            if isinstance(item, dict):
+                val = next((v for v in item.values() if isinstance(v, str) and v.strip()), "")
+            else:
+                val = str(item or "").strip()
+            if val and val not in out:
+                out.append(val)
+        return out or list(fallback or [])
 
     def _repair_llm(self, query, data, base):
-        relation = self._relation(data.get("temporal_relation"), query)
-        selector = self._selector(data.get("temporal_selector"), query)
-        nv = base.needs_visual or bool(data.get("needs_visual", False))
-        ns = base.needs_speech or bool(data.get("needs_speech", False))
-        no = base.needs_ocr or bool(data.get("needs_ocr", False))
+        relation = self._validate_relation(data.get("temporal_relation"))
+        selector = self._validate_selector(data.get("temporal_selector"))
+        nv = bool(data.get("needs_visual", base.needs_visual))
+        ns = bool(data.get("needs_speech", base.needs_speech))
+        no = bool(data.get("needs_ocr", base.needs_ocr))
+        if not (nv or ns or no):
+            nv = ns = no = True
         active = [m for m, ok in (("visual",nv),("speech",ns),("ocr",no)) if ok] or ["visual","speech","ocr"]
+        expanded = self._clean_str_list(data.get("expanded_queries"))
+        merged_expanded = list(dict.fromkeys([query] + expanded))[:3]
+        primary_mod = self._modality(data.get("primary_modality"), base.primary_modality)
+        left_mod = self._modality(data.get("relation_left_modality"), base.relation_left_modality)
+        right_mod = self._modality(data.get("relation_right_modality"), base.relation_right_modality)
+        if relation != "none" and left_mod == right_mod:
+            distinct = [m for m in active if m != left_mod]
+            if distinct:
+                right_mod = distinct[0]
+            else:
+                right_mod = "speech" if left_mod != "speech" else "visual"
         return QueryIntent(
             original_query=query,
             intent=(
@@ -148,93 +252,41 @@ class FastQueryUnderstander:
                 if relation != "none" or selector != "any"
                 else "content_search"
             ),
-            entities=list(data.get("entities") or base.entities),
+            entities=self._clean_str_list(data.get("entities"), base.entities),
             temporal_selector=selector,
             temporal_relation=relation,
             visual_query=str(data.get("visual_query") or base.visual_query),
             speech_query=str(data.get("speech_query") or base.speech_query),
             ocr_query=str(data.get("ocr_query") or base.ocr_query),
-            primary_modality=self._modality(data.get("primary_modality"), base.primary_modality),
-            relation_left_modality=self._modality(data.get("relation_left_modality"), base.relation_left_modality),
-            relation_right_modality=self._modality(data.get("relation_right_modality"), base.relation_right_modality),
+            primary_modality=primary_mod,
+            relation_left_modality=left_mod,
+            relation_right_modality=right_mod,
             needs_visual=nv, needs_speech=ns, needs_ocr=no,
             requires_spatial_grounding=base.requires_spatial_grounding or bool(data.get("requires_spatial_grounding", False)),
             modality_weights=self._weights(data.get("modality_weights"), active),
-            expanded_queries=list(dict.fromkeys([query] + list(data.get("expanded_queries") or [])))[:3],
+            expanded_queries=merged_expanded,
         )
 
     def _fallback(self, query):
-        q = f" {query.casefold()} "
-        relation = self._relation("", query)
-        selector = self._selector("", query)
-        ocr_terms = ["written","text","code","command","command-line","terminal","dockerfile","screen","port","expose",
-                     "مكتوب","كود","أمر","شاشة","سطر","منفذ"]
-        speech_terms = [
-            "say", "says", "said",
-            "mention", "mentions", "mentioned",
-            "speaker", "speaks", "spoken",
-            "explain", "explains", "explained",
-            "discuss", "discusses", "narrate", "describes",
-            "شرح", "يشرح", "يتحدث", "يقول",
-        ]
-        visual_terms = ["show","shows","appear","display","displays","interface","terminal","screen","person","object",
-                        "واجهة","يظهر","يعرض"]
-        no = self._contains(q, ocr_terms)
-        ns = self._contains(q, speech_terms) or relation != "none"
-        nv = self._contains(q, visual_terms) or no or relation != "none"
-
-        connector = next((x.strip() for x in (" while "," during "," at the same time "," بينما "," أثناء ",
-                                               " before "," قبل "," after "," بعد ") if x in q), None)
-        left, right = query, ""
-        if connector:
-            parts = re.split(re.escape(connector), query, maxsplit=1, flags=re.IGNORECASE)
-            if len(parts) == 2: left, right = parts[0].strip(), parts[1].strip()
-
-        def mod(clause):
-            c = clause.casefold()
-            if self._contains(c, speech_terms): return "speech"
-            if self._contains(c, ocr_terms): return "ocr"
-            return "visual"
-
-        lm = mod(left)
-        rm = mod(right) if right else ("speech" if lm != "speech" else "visual")
-        clauses = {
-            "visual": "",
-            "speech": "",
-            "ocr": "",
-        }
-        clauses[lm] = left
-
-        if right:
-            if rm == lm:
-                if self._contains(right, speech_terms):
-                    rm = "speech"
-                elif self._contains(right, ocr_terms):
-                    rm = "ocr"
-                else:
-                    rm = "visual"
-            clauses[rm] = right
-
-        if no and not clauses["ocr"]:
-            clauses["ocr"] = left if relation != "none" else query
-        if nv and not clauses["visual"]:
-            clauses["visual"] = left if relation != "none" else query
-        if ns and not clauses["speech"]:
-            clauses["speech"] = right or query
-
-        active = [m for m, ok in (("visual",nv),("speech",ns),("ocr",no)) if ok] or ["visual","speech","ocr"]
-        if nv and ns and no: weights = {"visual":0.30,"speech":0.30,"ocr":0.40}
-        elif nv and no: weights = {"visual":0.35,"ocr":0.65}
-        else: weights = {m:1/len(active) for m in active}
+        active = ["visual", "speech", "ocr"]
+        weights = {m: 1.0 / len(active) for m in active}
 
         return QueryIntent(
             original_query=query,
-            intent="temporal_search" if relation != "none" or selector != "any" else "content_search",
-            entities=[x for x in re.findall(r"[\w.-]+", query) if len(x)>2][:16],
-            temporal_selector=selector, temporal_relation=relation,
-            visual_query=clauses["visual"], speech_query=clauses["speech"], ocr_query=clauses["ocr"],
-            primary_modality=lm, relation_left_modality=lm, relation_right_modality=rm,
-            needs_visual=nv, needs_speech=ns, needs_ocr=no,
-            requires_spatial_grounding=nv or no,
-            modality_weights=weights, expanded_queries=[query],
+            intent="content_search",
+            entities=[x for x in re.findall(r"[\w.-]+", query) if len(x) > 2][:16],
+            temporal_selector="any",
+            temporal_relation="none",
+            visual_query=query,
+            speech_query=query,
+            ocr_query=query,
+            primary_modality="visual",
+            relation_left_modality="visual",
+            relation_right_modality="speech",
+            needs_visual=True,
+            needs_speech=True,
+            needs_ocr=True,
+            requires_spatial_grounding=True,
+            modality_weights=weights,
+            expanded_queries=[query],
         )

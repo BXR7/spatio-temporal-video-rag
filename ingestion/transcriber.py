@@ -108,6 +108,23 @@ class AudioTranscriber:
             pass
         return output
 
+    @staticmethod
+    def _load_pcm16_mono(audio_path: str):
+        import wave
+        import numpy as np
+
+        with wave.open(audio_path, "rb") as handle:
+            channels = handle.getnchannels()
+            sample_width = handle.getsampwidth()
+            sample_rate = handle.getframerate()
+            frames = handle.readframes(handle.getnframes())
+        if sample_width != 2 or sample_rate != 16000:
+            return None
+        pcm = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            pcm = pcm.reshape(-1, channels).mean(axis=1)
+        return pcm
+
     def transcribe_audio(self, audio_path):
         if not os.path.exists(audio_path):
             return []
@@ -116,10 +133,24 @@ class AudioTranscriber:
 
         if self.model is not None:
             try:
+                asr_lang = os.environ.get("VIDEO_RAG_ASR_LANG", "").strip() or None
+                asr_prompt = os.environ.get("VIDEO_RAG_ASR_PROMPT", "").strip() or None
+                transcribe_kwargs = {
+                    "word_timestamps": True,
+                    "vad_filter": True,
+                }
+                if asr_lang:
+                    transcribe_kwargs["language"] = asr_lang
+                if asr_prompt:
+                    transcribe_kwargs["initial_prompt"] = asr_prompt
+                audio_input = None
+                try:
+                    audio_input = self._load_pcm16_mono(audio_path)
+                except Exception:
+                    audio_input = None
                 segments, _ = self.model.transcribe(
-                    audio_path,
-                    word_timestamps=True,
-                    vad_filter=True,
+                    audio_input if audio_input is not None else audio_path,
+                    **transcribe_kwargs,
                 )
                 for segment in segments:
                     for word in segment.words or []:

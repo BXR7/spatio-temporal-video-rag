@@ -28,7 +28,7 @@ class OCRExtractor:
         max_frames_per_clip: int = 6,
         canvas_size: int = 1280,
     ):
-        self.languages = languages or ["en"]
+        self.languages = languages or ["ar", "en"]
         self.device = device or os.environ.get("VIDEO_RAG_OCR_DEVICE", "cpu")
         self.max_frames_per_clip = max(1, int(max_frames_per_clip))
         self.canvas_size = max(640, int(canvas_size))

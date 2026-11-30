@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 
 class SearchQueryRequest(BaseModel):
@@ -31,6 +31,7 @@ class DetailedSearchResponse(StrictSearchResponse):
     relation_satisfied: bool = True
     modality_spans: Dict[str, Any] = Field(default_factory=dict)
     spatial_evidence: Dict[str, Any] = Field(default_factory=dict)
+    frame_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     scores: Dict[str, float] = Field(default_factory=dict)
     stage_latencies: Dict[str, float] = Field(default_factory=dict)
 

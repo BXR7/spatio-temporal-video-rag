@@ -13,6 +13,7 @@ except Exception:
     torch = None
 
 from search.device_detector import configured_devices, release_cuda
+from search.text_utils import normalize_multilingual_text
 
 
 class VideoVerificationLayer:
@@ -84,10 +85,7 @@ class VideoVerificationLayer:
         normalized = str(text).casefold()
         normalized = re.sub(r"[_:/=]+", " ", normalized)
         normalized = re.sub(r"[-]+", " ", normalized)
-        normalized = " ".join(
-            re.findall(r"[a-z0-9.]+", normalized)
-        )
-        return normalized.strip()
+        return normalize_multilingual_text(normalized, keep_punctuation=False)
 
     @classmethod
     def _extract_ocr_targets(cls, query: str):
@@ -132,9 +130,9 @@ class VideoVerificationLayer:
                     "kind": "quoted_phrase",
                 })
 
-        # File names and common technical identifiers.
+        # File names and technical dot-separated identifiers (no hardcoded filenames).
         for match in re.finditer(
-            r"\b(?:Dockerfile|Makefile|[A-Za-z0-9_-]+\.(?:py|js|ts|json|yaml|yml|sh|txt|md|html|css))\b",
+            r"\b[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}\b",
             raw_query,
             flags=re.IGNORECASE,
         ):
@@ -250,18 +248,11 @@ class VideoVerificationLayer:
                 "exact": False,
             }
 
-        # Generic fallback only when the query has no structured OCR target.
-        stop_words = {
-            "where", "when", "what", "which", "is", "are", "was", "were",
-            "the", "a", "an", "in", "on", "at", "to", "of", "for",
-            "written", "write", "appear", "appears", "display", "displays",
-            "show", "shows", "find", "line", "file",
-            "أين", "متى", "ما", "في", "على", "الذي", "التي", "مكتوب", "يظهر",
-        }
+        # Generic fallback when the query has no structured OCR target.
         query_tokens = {
             token
             for token in query_norm.split()
-            if token not in stop_words and len(token) > 1
+            if len(token) > 1
         }
         region_tokens = set(region_norm.split())
         if not query_tokens or not region_tokens:
